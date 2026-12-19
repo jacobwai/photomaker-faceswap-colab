@@ -1,0 +1,21 @@
+# models and environments
+models/
+.venv/
+__pycache__/
+*.pyc
+.env
+# user data, inputs and outputs (never commit test data or results)
+data/
+face-swap-output/
+photomaker-reference/
+target.jpg
+Target.JPG
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+*.mov
+*.onnx
+*.zip
+*.safetensors
