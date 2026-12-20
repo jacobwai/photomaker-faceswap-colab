@@ -5,7 +5,7 @@ from __future__ import annotations
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import cv2
 import numpy as np
@@ -53,6 +53,8 @@ class DetectedFace:
 
 
 class _FaceShim:
+    """Dict- and attribute-compatible face shim for InsightFace genderage.get()."""
+
     def __init__(
         self,
         bbox: np.ndarray,
@@ -70,6 +72,58 @@ class _FaceShim:
         self.age = age
         self.gender = gender
         self.det_score = det_score
+        self._extra: dict[str, Any] = {
+            "bbox": bbox,
+            "kps": kps,
+            "embedding": embedding,
+            "normed_embedding": normed_embedding,
+            "age": age,
+            "gender": gender,
+            "det_score": det_score,
+        }
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "age":
+            return self.age
+        if key == "gender":
+            return self.gender
+        if key in self._extra:
+            return self._extra[key]
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._extra[key] = value
+        if key == "age":
+            self.age = int(value) if value is not None else -1
+        elif key == "gender":
+            self.gender = int(value) if value is not None else -1
+        elif hasattr(self, key):
+            setattr(self, key, value)
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        return key in self._extra or hasattr(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def keys(self) -> list[str]:
+        return list(self._extra.keys())
+
+    def values(self) -> list[Any]:
+        return [self[k] for k in self._extra]
+
+    def items(self) -> list[tuple[str, Any]]:
+        return [(k, self[k]) for k in self._extra]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._extra)
 
 
 _APPS: dict[tuple[str, str, tuple[str, ...], int, tuple[int, int]], Any] = {}
@@ -185,9 +239,23 @@ def estimate_age(
     if cx2 <= cx1 or cy2 <= cy1:
         return face.age
     crop = image_bgr[cy1:cy2, cx1:cx2]
+    crop_w = float(cx2 - cx1)
+    crop_h = float(cy2 - cy1)
+    crop_bbox = np.array(
+        [
+            max(0.0, x1 - cx1),
+            max(0.0, y1 - cy1),
+            min(crop_w, x2 - cx1),
+            min(crop_h, y2 - cy1),
+        ],
+        dtype=np.float32,
+    )
+    crop_kps = np.asarray(face.kps, dtype=np.float32) - np.array([cx1, cy1], dtype=np.float32)
+    crop_kps[:, 0] = np.clip(crop_kps[:, 0], 0.0, max(0.0, crop_w - 1.0))
+    crop_kps[:, 1] = np.clip(crop_kps[:, 1], 0.0, max(0.0, crop_h - 1.0))
     shim = _FaceShim(
-        bbox=np.array([0.0, 0.0, float(cx2 - cx1), float(cy2 - cy1)], dtype=np.float32),
-        kps=face.kps - np.array([cx1, cy1], dtype=np.float32),
+        bbox=crop_bbox,
+        kps=crop_kps,
         embedding=face.embedding,
         normed_embedding=face.normed_embedding,
         age=-1,
@@ -195,8 +263,21 @@ def estimate_age(
         det_score=face.det_score,
     )
     genderage.get(crop, shim)
-    face.age = int(getattr(shim, "age", -1))
-    face.gender = int(getattr(shim, "gender", -1))
+    age_out = int(shim.get("age", -1))
+    gender_out = int(shim.get("gender", -1))
+    face.age = age_out
+    face.gender = gender_out
+    raw = face.raw
+    if raw is not None:
+        try:
+            raw["age"] = age_out
+            raw["gender"] = gender_out
+        except Exception:
+            try:
+                setattr(raw, "age", age_out)
+                setattr(raw, "gender", gender_out)
+            except Exception:
+                pass
     return face.age
 
 
@@ -241,6 +322,35 @@ def propagate_face(
     )
 
 
+def _gate_face_min_size(faces: list[DetectedFace], min_px: int) -> list[DetectedFace]:
+    return [f for f in faces if f.width >= min_px and f.height >= min_px]
+
+
+def _gate_single_face_count(faces: list[DetectedFace], label: str) -> None:
+    if len(faces) != 1:
+        raise FaceSwapError(f"{label}: expected 1 face, found {len(faces)}")
+
+
+def _gate_face_min_age(face: DetectedFace, min_age: int, label: str) -> None:
+    if face.age < min_age:
+        raise FaceSwapError(f"{label}: estimated age {face.age} below {min_age}")
+
+
+def _gate_buffalo_archive_provenance(
+    archive_path: Path | None,
+    model_dir: Path,
+    model_name: str,
+    expected_sha256: str,
+) -> None:
+    if archive_path is not None and not verify_sha256(archive_path, expected_sha256):
+        warnings.warn(
+            f"Extracted {model_name} found at {model_dir}, but co-located archive "
+            f"{archive_path} failed SHA-256 provenance check.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+
 class FaceDetector:
     """Still-image compatibility wrapper enforcing 640+genderage, size, and age gates."""
 
@@ -256,16 +366,17 @@ class FaceDetector:
         else:
             bgr = np.asarray(image, dtype=np.uint8)
         faces = detect_faces(bgr, config=self.config, allowed_modules=None, det_size=(640, 640))
-        return [f for f in faces if f.width >= MIN_FACE_PX and f.height >= MIN_FACE_PX]
+        faces = _gate_face_min_size(faces, MIN_FACE_PX)  # GATE: face_min_size
+        return faces
 
     def single_face(self, image: Any, label: str = "image") -> DetectedFace:
         faces = self.detect(image)
-        if len(faces) != 1:
-            raise FaceSwapError(f"{label}: expected 1 face, found {len(faces)}")
+        _gate_single_face_count(faces, label)  # GATE: single_face_count
+        if not faces:
+            raise FaceSwapError(f"{label}: expected 1 face, found 0")
         face = faces[0]
         min_age = max(MIN_EST_AGE, self.config.min_age)
-        if face.age < min_age:
-            raise FaceSwapError(f"{label}: estimated age {face.age} below {min_age}")
+        _gate_face_min_age(face, min_age, label)  # GATE: face_min_age
         return face
 
 
@@ -283,13 +394,7 @@ def ensure_models(config: Config | None = None) -> Path:
     layout = resolve_model_layout(root, model_name=cfg.model_name, archive_name=asset.effective_name())
 
     if layout.model_dir is not None:
-        if layout.archive_path is not None and not verify_sha256(layout.archive_path, asset.sha256):
-            warnings.warn(
-                f"Extracted {cfg.model_name} found at {layout.model_dir}, but co-located archive "
-                f"{layout.archive_path} failed SHA-256 provenance check.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+        _gate_buffalo_archive_provenance(layout.archive_path, layout.model_dir, cfg.model_name, asset.sha256)  # GATE: buffalo_archive_sha256
         get_app(config=cfg, allowed_modules=None, det_size=cfg.det_size)
         return layout.model_dir
 

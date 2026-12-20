@@ -6,12 +6,13 @@ import json
 import subprocess
 import time
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from .config import Config, sha256_file
+from .config import Config, FaceSwapError, sha256_file
 from .face_detect import DetectedFace, detect_faces, ensure_models, estimate_age, propagate_face
 from .labelling import label_frame
 from .swap_engine import SwapEngine
@@ -42,14 +43,74 @@ class VideoResult:
         return float(np.mean(self.similarity_samples))
 
 
-def _mux_audio(silent_video: Path, source_video: Path, output: Path) -> tuple[bool, str | None]:
-    """Mux audio with ffmpeg; on failure or missing binary, fall back to silent video."""
+def _parse_rational_fps(raw: str | None) -> Fraction | None:
+    if not raw:
+        return None
+    val = raw.strip()
+    if not val or val in {"0/0", "N/A"}:
+        return None
+    try:
+        frac = Fraction(val)
+    except (ValueError, ZeroDivisionError):
+        return None
+    if frac <= 0:
+        return None
+    return frac
+
+
+def _probe_video_fps(source_video: Path, fallback_fps: float) -> Fraction:
+    """Probe exact rational frame rate from ffprobe (r_frame_rate / avg_frame_rate)."""
+    cmd = [
+        "ffprobe",
+        "-v", "error",
+        "-select_streams", "v:0",
+        "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+        "-of", "json",
+        str(source_video),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0 and proc.stdout:
+            payload = json.loads(proc.stdout)
+            streams = payload.get("streams") or []
+            if streams:
+                stream = streams[0]
+                r_frac = _parse_rational_fps(stream.get("r_frame_rate"))
+                avg_frac = _parse_rational_fps(stream.get("avg_frame_rate"))
+                if r_frac is not None:
+                    if avg_frac is None or abs(float(r_frac - avg_frac)) < 0.05:
+                        return r_frac
+                    return avg_frac
+                if avg_frac is not None:
+                    return avg_frac
+    except Exception:
+        pass
+
+    if fallback_fps > 0:
+        return Fraction(fallback_fps).limit_denominator(10000)
+    return Fraction(25, 1)
+
+
+def _mux_audio(
+    silent_video: Path,
+    source_video: Path,
+    output: Path,
+    fps_frac: Fraction,
+) -> tuple[bool, str | None]:
+    """Mux audio with ffmpeg while preserving exact video frame count and rational fps."""
+    fps_expr = f"{fps_frac.numerator}/{fps_frac.denominator}"
     cmd = [
         "ffmpeg", "-y",
+        "-r", fps_expr,
         "-i", str(silent_video),
         "-i", str(source_video),
         "-map", "0:v:0", "-map", "1:a:0?",
-        "-c:v", "copy", "-c:a", "aac", "-shortest",
+        "-c:v", "copy",
+        "-fps_mode", "passthrough",
+        "-r", fps_expr,
+        "-c:a", "aac",
+        "-af", "apad",
+        "-shortest",
         str(output),
     ]
     try:
@@ -87,6 +148,43 @@ def _hist_diff(prev_hist: np.ndarray | None, curr_bgr: np.ndarray) -> tuple[floa
     return dist, hist
 
 
+def _gate_source_single_face(source_faces: list[DetectedFace], config: Config) -> None:
+    if len(source_faces) == 1:
+        return
+    if config.allow_missing_source_face:
+        return
+    raise ValueError(f"Source image must contain exactly one face, got {len(source_faces)}")
+
+
+def _gate_source_min_age(source_face: DetectedFace | None, config: Config) -> None:
+    if source_face is None:
+        return
+    if source_face.age < config.min_age:
+        raise ValueError("Source face estimated below minimum age; refusing.")
+
+
+def _gate_frame_single_face(faces: list[DetectedFace], config: Config) -> bool:
+    if not config.require_single_face:
+        return True
+    return len(faces) == 1
+
+
+def _gate_frame_min_age(age: int, config: Config) -> bool:
+    return age >= config.min_age
+
+
+def _gate_propagated_min_age(cached_age_ok: bool | None) -> bool:
+    return cached_age_ok is not False
+
+
+def _gate_post_swap_similarity(post_sim: float, config: Config) -> bool:
+    return post_sim >= config.similarity_threshold
+
+
+def _gate_visible_labelling(frame: np.ndarray, config: Config) -> np.ndarray:
+    return label_frame(frame, visible=config.visible_label)
+
+
 def swap_video(
     source_image: Path,
     target_video: Path,
@@ -109,17 +207,16 @@ def swap_video(
     source_faces = detect_faces(
         source_bgr, config=config, allowed_modules=None, det_size=config.det_size
     )
-    has_source_face = len(source_faces) == 1
-    if not has_source_face and not config.allow_missing_source_face:
-        raise ValueError(f"Source image must contain exactly one face, got {len(source_faces)}")
-    source_face = source_faces[0] if has_source_face else None
-    if source_face is not None and source_face.age < config.min_age:
-        raise ValueError("Source face estimated below minimum age; refusing.")
+    _gate_source_single_face(source_faces, config)  # GATE: source_single_face
+    source_face = source_faces[0] if len(source_faces) == 1 else None
+    _gate_source_min_age(source_face, config)  # GATE: source_min_age
 
     cap = cv2.VideoCapture(str(target_video))
     if not cap.isOpened():
         raise ValueError(f"Cannot open video: {target_video}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    cap_fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
+    fps_frac = _probe_video_fps(target_video, cap_fps)
+    fps = float(fps_frac)
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     max_frames = int(max_seconds * fps) if max_seconds is not None and max_seconds > 0 else None
@@ -183,63 +280,83 @@ def swap_video(
                     prev_center = None
                     cached_age_ok = None
                     prev_hist = curr_hist
-                    writer.write(label_frame(frame, visible=config.visible_label))
+                    rendered = frame
+                    rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                    writer.write(rendered)
                     result.frame_times_sec.append(time.monotonic() - t0)
                     continue
-                if config.require_single_face and len(faces) > 1:
+                frame_single_ok = True
+                frame_single_ok = _gate_frame_single_face(faces, config)  # GATE: frame_single_face
+                if not frame_single_ok:
                     result.refused_frames += 1
                     prev_hist = curr_hist
-                    writer.write(label_frame(frame, visible=config.visible_label))
+                    rendered = frame
+                    rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                    writer.write(rendered)
                     result.frame_times_sec.append(time.monotonic() - t0)
                     continue
                 face = _select_face(faces, prev_center)
                 assert face is not None
                 age = face.age if face.age >= 0 else estimate_age(frame, face, config)
-                cached_age_ok = age >= config.min_age
+                cached_age_ok = True
+                cached_age_ok = _gate_frame_min_age(age, config)  # GATE: frame_min_age
                 if not cached_age_ok:
                     result.refused_frames += 1
                     prev_face = face
                     prev_center = face.center
                     prev_hist = curr_hist
-                    writer.write(label_frame(frame, visible=config.visible_label))
+                    rendered = frame
+                    rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                    writer.write(rendered)
                     result.frame_times_sec.append(time.monotonic() - t0)
                     continue
             else:
                 if prev_center is not None and prev_face is not None:
                     face = propagate_face(prev_face, 0.0, 0.0, frame.shape[:2])
                     result.propagated_frames += 1
-                    if cached_age_ok is False:
+                    prop_age_ok = True
+                    prop_age_ok = _gate_propagated_min_age(cached_age_ok)  # GATE: propagated_min_age
+                    if not prop_age_ok:
                         result.refused_frames += 1
                         prev_hist = curr_hist
-                        writer.write(label_frame(frame, visible=config.visible_label))
+                        rendered = frame
+                        rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                        writer.write(rendered)
                         result.frame_times_sec.append(time.monotonic() - t0)
                         continue
                 else:
                     result.no_face_frames += 1
                     prev_hist = curr_hist
-                    writer.write(label_frame(frame, visible=config.visible_label))
+                    rendered = frame
+                    rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                    writer.write(rendered)
                     result.frame_times_sec.append(time.monotonic() - t0)
                     continue
 
-            if source_face is None:
+            try:
+                swapped = engine.swap(frame, face, source_face)
+            except FaceSwapError:
                 result.refused_frames += 1
                 prev_face = face
                 prev_center = face.center
                 prev_hist = curr_hist
-                writer.write(label_frame(frame, visible=config.visible_label))
+                rendered = frame
+                rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                writer.write(rendered)
                 result.frame_times_sec.append(time.monotonic() - t0)
                 continue
 
-            swapped = engine.swap(frame, face, source_face)
             prev_face = face
             prev_center = face.center
             prev_hist = curr_hist
 
-            pre_sim = float(np.dot(face.normed_embedding, source_face.normed_embedding))
-            if every == 0 or (result.swapped_frames + 1) % every == 0:
-                result.pre_swap_similarity_samples.append(pre_sim)
+            pre_sim: float | None = None
+            if source_face is not None:
+                pre_sim = float(np.dot(face.normed_embedding, source_face.normed_embedding))
+                if every == 0 or (result.swapped_frames + 1) % every == 0:
+                    result.pre_swap_similarity_samples.append(pre_sim)
 
-            if config.video_similarity_post_swap:
+            if config.video_similarity_post_swap and source_face is not None:
                 check = detect_faces(
                     swapped,
                     config=config,
@@ -248,13 +365,19 @@ def swap_video(
                 )
                 if not check:
                     result.refused_frames += 1
-                    writer.write(label_frame(frame, visible=config.visible_label))
+                    rendered = frame
+                    rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                    writer.write(rendered)
                     result.frame_times_sec.append(time.monotonic() - t0)
                     continue
                 post_sim = float(np.dot(check[0].normed_embedding, source_face.normed_embedding))
-                if post_sim < config.similarity_threshold:
+                sim_ok = True
+                sim_ok = _gate_post_swap_similarity(post_sim, config)  # GATE: post_swap_similarity_threshold
+                if not sim_ok:
                     result.refused_frames += 1
-                    writer.write(label_frame(frame, visible=config.visible_label))
+                    rendered = frame
+                    rendered = _gate_visible_labelling(frame, config)  # GATE: visible_labelling
+                    writer.write(rendered)
                     result.frame_times_sec.append(time.monotonic() - t0)
                     continue
                 result.swapped_frames += 1
@@ -262,16 +385,18 @@ def swap_video(
                     result.similarity_samples.append(post_sim)
             else:
                 result.swapped_frames += 1
-                if every == 0 or result.swapped_frames % every == 0:
+                if pre_sim is not None and (every == 0 or result.swapped_frames % every == 0):
                     result.similarity_samples.append(pre_sim)
 
-            writer.write(label_frame(swapped, visible=config.visible_label))
+            rendered = swapped
+            rendered = _gate_visible_labelling(swapped, config)  # GATE: visible_labelling
+            writer.write(rendered)
             result.frame_times_sec.append(time.monotonic() - t0)
     finally:
         cap.release()
         writer.release()
 
-    mux_failed, mux_error = _mux_audio(silent, target_video, output_video)
+    mux_failed, mux_error = _mux_audio(silent, target_video, output_video, fps_frac)
     result.mux_failed = mux_failed
     result.mux_error = mux_error
     result.elapsed_sec = time.monotonic() - started
@@ -286,6 +411,7 @@ def swap_video(
         "width": width,
         "height": height,
         "fps": fps,
+        "fps_rational": f"{fps_frac.numerator}/{fps_frac.denominator}",
         "frames": result.total_frames,
         "frames_swapped": result.swapped_frames,
         "frames_no_face": result.no_face_frames,

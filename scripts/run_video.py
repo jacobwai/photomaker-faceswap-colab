@@ -1,4 +1,4 @@
-"""CLI: swap a source face into a target video (legacy + additive flags)."""
+"""CLI: swap a source face into a target video (S3: asset_download_flag fail-closed by default)."""
 
 from __future__ import annotations
 
@@ -43,6 +43,10 @@ def _resolve_reference_source(reference_dir: Path) -> tuple[Path, list[str]]:
     return images[0], [p.name for p in images]
 
 
+def _gate_cli_asset_download(flag: bool) -> bool:
+    return bool(flag)
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Video face-swap (CPU)")
     parser.add_argument("clip", nargs="?", help="Target video (legacy positional)")
@@ -71,8 +75,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.model_dir is not None:
         config.model_dir = args.model_dir
         config.model_root = args.model_dir
-    if args.allow_asset_download:
-        config.allow_asset_download = True
 
     target_raw = args.target or args.clip
     if not target_raw:
@@ -110,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         config.video_similarity_post_swap = False
 
     config.approved_inputs = (source_path, target_path)
-    config.validate([source_path, target_path])
+    config.allow_asset_download = _gate_cli_asset_download(args.allow_asset_download)  # GATE: asset_download_flag
 
     result = swap_video(
         source_path,

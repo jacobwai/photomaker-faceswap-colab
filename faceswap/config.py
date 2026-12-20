@@ -32,6 +32,9 @@ MIN_EST_AGE = 20
 BUFFALO_L_SHA256 = "80ffe37d8a5940d59a7384c201a2a38d4741f2f3c51eef46ebb28218a7b0ca2f"
 INSWAPPER_SHA256 = "e4a3f08c753cb72d04e10aa0f7dbe3deebbf39567d4ead6dce08e98aa49e16af"
 
+VALID_ENGINES = {"diffusion", "inswapper", "inswapper (CPU) video"}
+VALID_BACKENDS = {"torchtpu", "cpu", "cuda", "onnxruntime"}
+
 
 class FaceSwapError(RuntimeError):
     """Domain error for safety gates, missing/corrupt assets, or invalid inputs."""
@@ -133,21 +136,38 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _check_sha256(path: Path, expected_sha256: str) -> bool:
+    digest = (expected_sha256 or "").strip().lower()
+    if not digest:
+        return False
+    return sha256_file(path).lower() == digest
+
+
+def _check_unpinned_override(path: Path) -> bool:
+    if _env_bool("FACESWAP_ALLOW_UNPINNED", False):
+        warnings.warn(
+            f"FACESWAP_ALLOW_UNPINNED=1 active: skipping SHA-256 check for {path}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return path.stat().st_size > 0
+    return False
+
+
 def verify_sha256(path: Path, expected_sha256: str) -> bool:
     """Verify SHA-256 hex digest; empty digest fails closed unless FACESWAP_ALLOW_UNPINNED=1."""
     if not path.is_file():
         return False
     digest = (expected_sha256 or "").strip().lower()
-    if not digest:
-        if _env_bool("FACESWAP_ALLOW_UNPINNED", False):
-            warnings.warn(
-                f"FACESWAP_ALLOW_UNPINNED=1 active: skipping SHA-256 check for {path}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return path.stat().st_size > 0
+    sha256_ok = True
+    sha256_ok = _check_sha256(path, digest)  # GATE: sha256_verify
+    if sha256_ok:
+        return True
+    if digest:
         return False
-    return sha256_file(path).lower() == digest
+    unpinned_ok = False
+    unpinned_ok = _check_unpinned_override(path)  # GATE: allow_unpinned
+    return unpinned_ok
 
 
 def _resolve_buffalo_asset() -> Asset:
@@ -210,8 +230,6 @@ def resolve_model_layout(
             matched_archive = cand
             break
 
-    # Determine the root to pass to insightface.app.FaceAnalysis(name=model_name, root=app_root).
-    # FaceAnalysis looks for <app_root>/models/<model_name>/<detector_filename>.
     if matched_dir is not None:
         if matched_dir.parent.name == "models":
             app_root = matched_dir.parent.parent
@@ -232,6 +250,34 @@ def resolve_model_layout(
         candidate_dirs=candidate_dirs,
         candidate_archives=candidate_archives,
     )
+
+
+def _verify_existing_asset_gate(dest: Path, expected_sha256: str) -> bool:
+    if verify_sha256(dest, expected_sha256):
+        return True
+    dest.unlink(missing_ok=True)
+    raise FaceSwapError(f"SHA-256 mismatch for existing asset {dest}; deleted.")
+
+
+def _gate_asset_download_allowed(allow_download: bool, dest: Path) -> None:
+    if not allow_download:
+        raise FaceSwapError(f"Missing required asset {dest} (download disabled).")
+
+
+def _gate_downloaded_sha256(part: Path, expected_sha256: str, asset_name: str) -> None:
+    if not verify_sha256(part, expected_sha256):
+        part.unlink(missing_ok=True)
+        raise FaceSwapError(f"SHA-256 mismatch for downloaded asset {asset_name}; deleted.")
+
+
+def _gate_inswapper_sha256(candidate: Path, expected_sha256: str) -> None:
+    if not verify_sha256(candidate, expected_sha256):
+        raise FaceSwapError(f"Corrupt inswapper weights at {candidate}")
+
+
+def _gate_ensure_inswapper_sha256(candidate: Path, expected_sha256: str) -> None:
+    if not verify_sha256(candidate, expected_sha256):
+        raise FaceSwapError(f"Corrupt inswapper weights at {candidate}")
 
 
 def fetch_asset(
@@ -256,13 +302,12 @@ def fetch_asset(
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     if dest.is_file():
-        if verify_sha256(dest, asset.sha256):
+        asset_ok = True
+        asset_ok = _verify_existing_asset_gate(dest, asset.sha256)  # GATE: asset_exists_verify
+        if asset_ok:
             return dest
-        dest.unlink(missing_ok=True)
-        raise FaceSwapError(f"SHA-256 mismatch for existing asset {dest}; deleted.")
 
-    if not allow_download:
-        raise FaceSwapError(f"Missing required asset {dest} (download disabled).")
+    _gate_asset_download_allowed(allow_download, dest)  # GATE: asset_download_allowed
     if not asset.url:
         raise FaceSwapError(f"No download URL configured for asset {asset.effective_name()}.")
 
@@ -270,11 +315,7 @@ def fetch_asset(
     try:
         with urllib.request.urlopen(asset.url, timeout=60) as resp, part.open("wb") as out:
             shutil.copyfileobj(resp, out)
-        if not verify_sha256(part, asset.sha256):
-            part.unlink(missing_ok=True)
-            raise FaceSwapError(
-                f"SHA-256 mismatch for downloaded asset {asset.effective_name()}; deleted."
-            )
+        _gate_downloaded_sha256(part, asset.sha256, asset.effective_name())  # GATE: asset_download_sha256
         os.replace(part, dest)
     except Exception:
         part.unlink(missing_ok=True)
@@ -413,20 +454,42 @@ class Config:
     def effective_model_root(self) -> Path:
         return self.model_dir if self.model_dir is not None else self.model_root
 
-    def validate(self, inputs: Iterable[Path] | None = None) -> None:
+    def _gate_consent(self) -> None:
         if not self.consent_confirmed:
             raise FaceSwapError("Consent gate failed: set consent_confirmed=True or FACESWAP_CONSENT=1.")
+
+    def _gate_noncommercial_research(self) -> None:
         if not self.noncommercial_research_confirmed:
             raise FaceSwapError(
                 "Research gate failed: set noncommercial_research_confirmed=True or FACESWAP_RESEARCH=1."
             )
-        approved = {p.resolve() for p in self.approved_inputs}
-        if not approved:
+
+    def _gate_approved_inputs_nonempty(self) -> None:
+        if not {p.resolve() for p in self.approved_inputs}:
             raise FaceSwapError("Approved inputs gate failed: approved_inputs is empty.")
+
+    def _gate_engine_valid(self) -> None:
+        if self.engine not in VALID_ENGINES:
+            raise FaceSwapError(f"Unsupported engine: {self.engine!r}")
+
+    def _gate_backend_valid(self) -> None:
+        if self.backend not in VALID_BACKENDS:
+            raise FaceSwapError(f"Unsupported backend: {self.backend!r}")
+
+    def _gate_input_approved(self, item: Path) -> None:
+        approved = {p.resolve() for p in self.approved_inputs}
+        if item.resolve() not in approved:
+            raise FaceSwapError(f"Input {item} is not in approved_inputs.")
+
+    def validate(self, inputs: Iterable[Path] | None = None) -> None:
+        self._gate_consent()  # GATE: consent
+        self._gate_noncommercial_research()  # GATE: noncommercial_research
+        self._gate_approved_inputs_nonempty()  # GATE: approved_inputs_nonempty
+        self._gate_engine_valid()  # GATE: engine_valid
+        self._gate_backend_valid()  # GATE: backend_valid
         if inputs is not None:
             for item in inputs:
-                if item.resolve() not in approved:
-                    raise FaceSwapError(f"Input {item} is not in approved_inputs.")
+                self._gate_input_approved(item)  # GATE: input_approved
 
     def inswapper_candidates(self) -> list[Path]:
         root = self.effective_model_root().expanduser()
@@ -445,8 +508,7 @@ class Config:
         asset = _resolve_inswapper_asset()
         for candidate in self.inswapper_candidates():
             if candidate.is_file():
-                if not verify_sha256(candidate, asset.sha256):
-                    raise FaceSwapError(f"Corrupt inswapper weights at {candidate}")
+                _gate_inswapper_sha256(candidate, asset.sha256)  # GATE: inswapper_sha256
                 return candidate
         raise FaceSwapError(
             f"Missing verified inswapper weights; checked {self.inswapper_candidates()[0]}"
@@ -458,8 +520,7 @@ def ensure_inswapper(config: Config) -> Path:
     asset = _resolve_inswapper_asset()
     for candidate in config.inswapper_candidates():
         if candidate.is_file():
-            if not verify_sha256(candidate, asset.sha256):
-                raise FaceSwapError(f"Corrupt inswapper weights at {candidate}")
+            _gate_ensure_inswapper_sha256(candidate, asset.sha256)  # GATE: ensure_inswapper_sha256
             return candidate
     return fetch_asset(
         asset,

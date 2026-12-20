@@ -16,7 +16,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from faceswap.config import load_config, parse_det_size, resolve_model_layout
+from faceswap.config import Config, load_config, parse_det_size, resolve_model_layout
 from faceswap.face_detect import detect_faces
 from faceswap.video import swap_video
 
@@ -66,6 +66,18 @@ def _default_local_model_root() -> Path:
     return Path("models")
 
 
+def _enable_bench_consent(cfg: Config) -> None:
+    cfg.consent_confirmed = True
+
+
+def _enable_bench_research(cfg: Config) -> None:
+    cfg.noncommercial_research_confirmed = True
+
+
+def _enable_bench_asset_download(cfg: Config, allow_download: bool) -> None:
+    cfg.allow_asset_download = bool(allow_download)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Synthetic video face-swap benchmark.")
     parser.add_argument("--frames", type=int, default=30)
@@ -84,12 +96,12 @@ def main() -> int:
     model_root = args.model_dir if args.model_dir is not None else _default_local_model_root()
     cfg.model_dir = model_root
     cfg.model_root = model_root
-    cfg.allow_asset_download = bool(args.allow_asset_download)
     cfg.video_det_size = args.det_size
     cfg.video_detect_interval = max(1, args.detect_interval)
     cfg.video_slim_modules = args.slim_modules
-    cfg.consent_confirmed = True
-    cfg.noncommercial_research_confirmed = True
+    _enable_bench_consent(cfg)
+    _enable_bench_research(cfg)
+    _enable_bench_asset_download(cfg, args.allow_asset_download)
     cfg.allow_missing_source_face = True
 
     layout = resolve_model_layout(model_root, model_name=cfg.model_name)
