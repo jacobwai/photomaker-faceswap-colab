@@ -43,9 +43,9 @@ def _validate_config(config: SwapConfig) -> None:
     if not isinstance(config.region, str) or not config.region.strip():
         raise ValueError("region must be a non-empty string")
     if (not isinstance(config.feather_sigma, (int, float)) or isinstance(config.feather_sigma, bool) or not math.isfinite(config.feather_sigma) or not (0.0 <= config.feather_sigma <= MAX_FEATHER_SIGMA)):
-        raise ValueError("feather_sigma must be a finite number >= 0")
+        raise ValueError(f"feather_sigma must be a finite number in [0.0, {MAX_FEATHER_SIGMA}]")
     if (not isinstance(config.colour_strength, (int, float)) or isinstance(config.colour_strength, bool) or not math.isfinite(config.colour_strength) or not (0.0 <= config.colour_strength <= MAX_COLOUR_STRENGTH)):  # MF03 hard cap
-        raise ValueError("colour_strength must be a finite number in [0.0, 1.0]")
+        raise ValueError(f"colour_strength must be a finite number in [0.0, {MAX_COLOUR_STRENGTH}]")
 def _bbox_from_mask(mask: np.ndarray) -> Tuple[int, int, int, int]:
     ys, xs = np.where(mask > MASK_THRESHOLD)
     if xs.size == 0 or ys.size == 0:
