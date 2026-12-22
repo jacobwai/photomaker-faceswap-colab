@@ -2,6 +2,7 @@
 from __future__ import annotations
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Tuple
 import cv2
 import numpy as np
@@ -11,9 +12,33 @@ MAX_FEATHER_SIGMA: float = 50.0
 MAX_LAB_DELTA: float = 20.0  # MF03 hard source-retention bound
 MIN_STD_RATIO: float = 0.5
 MAX_STD_RATIO: float = 2.0
-ALLOWED_REGIONS: Tuple[str, ...] = ("left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair",)
+_BASE_ALLOWED_REGIONS: frozenset[str] = frozenset({"left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair",})
 # Hard-refused regions prevent non-consensual, intimate, or NSFW synthesis.
 REFUSED_REGIONS: frozenset[str] = frozenset({"groin","genital","genitals","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
+ALLOWED_REGIONS_CONFIG_PATH: Path = Path(__file__).resolve().parent / "allowed_regions.md"
+def _load_allowed_regions(config_path: Path = ALLOWED_REGIONS_CONFIG_PATH) -> Tuple[str, ...]:
+    """Load an active subset of clothed regions from a Markdown list config file."""
+    regions: list[str] = []
+    seen: set[str] = set()
+    for raw_line in Path(config_path).read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("- ", "* ")):
+            region = line[2:].strip().lower()
+            if not region:
+                raise ValueError(f"Empty region entry in {config_path}")
+            if region in REFUSED_REGIONS:
+                raise PermissionError(f"Hard refusal: config region '{region}' is disallowed")
+            if region not in _BASE_ALLOWED_REGIONS:
+                raise ValueError(f"Unsupported config region '{region}'; allowed subset of: {sorted(_BASE_ALLOWED_REGIONS)}")
+            if region not in seen:
+                regions.append(region)
+                seen.add(region)
+    if not regions:
+        raise ValueError(f"No allowed regions found in {config_path}")
+    return tuple(regions)
+ALLOWED_REGIONS: Tuple[str, ...] = _load_allowed_regions()
 @dataclass(frozen=True)
 class SwapConfig:
     """Parameters and policy gates for a clothed body-part swap."""
