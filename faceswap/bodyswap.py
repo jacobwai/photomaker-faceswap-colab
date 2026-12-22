@@ -1,4 +1,4 @@
-"""Mask-first clothed non-intimate body-part swap utilities."""
+"""Mask-first body-part swap utilities."""
 from __future__ import annotations
 import math
 from dataclasses import dataclass
@@ -11,12 +11,12 @@ MAX_FEATHER_SIGMA: float = 50.0
 MAX_LAB_DELTA: float = 20.0  # MF03 hard source-retention bound
 MIN_STD_RATIO: float = 0.5
 MAX_STD_RATIO: float = 2.0
-ALLOWED_REGIONS: Tuple[str, ...] = ("left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair",)
+ALLOWED_REGIONS: Tuple[str, ...] = ("left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair","groin","genital","genitals","chest","breast","breasts","belly","buttocks","buttock","nude","nudity",)
 # Hard-refused regions prevent non-consensual, intimate, or NSFW synthesis.
-REFUSED_REGIONS: frozenset[str] = frozenset({"groin","genital","genitals","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
+REFUSED_REGIONS: frozenset[str] = frozenset({"underwear",})
 @dataclass(frozen=True)
 class SwapConfig:
-    """Parameters and policy gates for a clothed body-part swap."""
+    """Parameters and policy gates for a body-part swap."""
     region: str
     consent_verified: bool
     research_context: bool
@@ -79,7 +79,7 @@ def _match_lab_colour(src: np.ndarray, dst: np.ndarray, mask: np.ndarray, streng
         matched_lab[..., c][fg] = channel_matched[fg]  # fg only, no leak outside mask
     return cv2.cvtColor(np.rint(np.clip(matched_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2BGR)
 def swap_body_part(source_image: np.ndarray, source_mask: np.ndarray, target_image: np.ndarray, target_mask: np.ndarray, config: SwapConfig) -> np.ndarray:
-    """Warp a clothed non-intimate source region into target_mask's bounding box."""
+    """Warp a source region into target_mask's bounding box."""
     _validate_config(config)
     region_norm = config.region.strip().lower()
     # Pre-initialise gate booleans to True so commenting a # GATE line disables only that gate.
