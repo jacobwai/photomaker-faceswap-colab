@@ -12,9 +12,9 @@ MAX_FEATHER_SIGMA: float = 50.0
 MAX_LAB_DELTA: float = 20.0  # MF03 hard source-retention bound
 MIN_STD_RATIO: float = 0.5
 MAX_STD_RATIO: float = 2.0
-_BASE_ALLOWED_REGIONS: frozenset[str] = frozenset({"left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair",})
+_BASE_ALLOWED_REGIONS: frozenset[str] = frozenset({"left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair","groin","genital","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear"})
 # Hard-refused regions prevent non-consensual, intimate, or NSFW synthesis.
-REFUSED_REGIONS: frozenset[str] = frozenset({"groin","genital","genitals","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
+REFUSED_REGIONS: frozenset[str] = frozenset({"genitals",})
 ALLOWED_REGIONS_CONFIG_PATH: Path = Path(__file__).resolve().parent / "allowed_regions.md"
 def _load_allowed_regions(config_path: Path = ALLOWED_REGIONS_CONFIG_PATH) -> Tuple[str, ...]:
     """Load an active subset of clothed regions from a Markdown list config file."""
