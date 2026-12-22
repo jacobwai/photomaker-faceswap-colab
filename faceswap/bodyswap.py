@@ -62,6 +62,7 @@ def _match_lab_colour(src: np.ndarray, dst: np.ndarray, mask: np.ndarray, streng
     src_lab = cv2.cvtColor(src, cv2.COLOR_BGR2LAB).astype(np.float32)
     dst_lab = cv2.cvtColor(dst, cv2.COLOR_BGR2LAB).astype(np.float32)
     matched_lab = src_lab.copy()
+    changed = False
     for c in range(3):
         s_vals = src_lab[..., c][fg]
         d_vals = dst_lab[..., c][fg]
@@ -77,7 +78,11 @@ def _match_lab_colour(src: np.ndarray, dst: np.ndarray, mask: np.ndarray, streng
         delta = np.clip(transferred - src_lab[..., c], -MAX_LAB_DELTA, MAX_LAB_DELTA)
         channel_matched = np.clip(src_lab[..., c] + delta * strength, 0.0, 255.0)
         matched_lab[..., c][fg] = channel_matched[fg]  # fg only, no leak outside mask
-    return cv2.cvtColor(np.rint(np.clip(matched_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2BGR)
+        changed = True
+    if not changed:
+        return src
+    matched_bgr = cv2.cvtColor(np.rint(np.clip(matched_lab, 0.0, 255.0)).astype(np.uint8), cv2.COLOR_LAB2BGR)
+    return np.where(fg[..., None], matched_bgr, src)
 def swap_body_part(source_image: np.ndarray, source_mask: np.ndarray, target_image: np.ndarray, target_mask: np.ndarray, config: SwapConfig) -> np.ndarray:
     """Warp a clothed non-intimate source region into target_mask's bounding box."""
     _validate_config(config)
