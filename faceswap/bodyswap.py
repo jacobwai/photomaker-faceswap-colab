@@ -12,7 +12,7 @@ MAX_FEATHER_SIGMA: float = 50.0
 MAX_LAB_DELTA: float = 20.0  # MF03 hard source-retention bound
 MIN_STD_RATIO: float = 0.5
 MAX_STD_RATIO: float = 2.0
-ALLOWED_REGIONS: frozenset[str] = frozenset({"left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair","groin","genital","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
+ALLOWED_REGIONS: frozenset[str] = frozenset({"torso","left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","hair","groin","genital","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
 # Hard-refused regions prevent non-consensual, intimate, or NSFW synthesis.
 REFUSED_REGIONS: frozenset[str] = frozenset({"genitals",})
 @dataclass(frozen=True)
