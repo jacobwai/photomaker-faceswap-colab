@@ -23,12 +23,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "faceswap"))
 
 REGION_FOLDERS = {
-    "left_arm": "arms",
-    "right_arm": "arms",
-    "left_hand": "hands",
-    "right_hand": "hands",
-    "left_leg": "legs",
-    "right_leg": "legs",
+    "arms": "arms",
+    "chest": "chest",
+    "hands": "hands",
+    "abdomen": "abdomen",
+    "legs": "legs",
+    "feet": "feets",
     "hair": "hair",
 }
 
