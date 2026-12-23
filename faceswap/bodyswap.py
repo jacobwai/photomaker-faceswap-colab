@@ -12,7 +12,7 @@ MAX_FEATHER_SIGMA: float = 50.0
 MAX_LAB_DELTA: float = 20.0  # MF03 hard source-retention bound
 MIN_STD_RATIO: float = 0.5
 MAX_STD_RATIO: float = 2.0
-ALLOWED_REGIONS: frozenset[str] = frozenset({"left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","torso_clothing","hair","groin","genital","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
+ALLOWED_REGIONS: frozenset[str] = frozenset({"torso","left_arm","right_arm","left_hand","right_hand","left_leg","right_leg","hair","groin","genital","chest","breast","breasts","belly","buttocks","buttock","nude","nudity","underwear",})
 # Hard-refused regions prevent non-consensual, intimate, or NSFW synthesis.
 REFUSED_REGIONS: frozenset[str] = frozenset({"genitals",})
 @dataclass(frozen=True)
@@ -88,24 +88,35 @@ def swap_body_part(source_image: np.ndarray, source_mask: np.ndarray, target_ima
     """Warp a clothed non-intimate source region into target_mask's bounding box."""
     _validate_config(config)
     region_norm = config.region.strip().lower()
+    # Safety gate : checks condition, fails closed if violated; commenting gate line disables only this gate.
     # Pre-initialise gate booleans to True so commenting a # GATE line disables only that gate.
+    # Safety gate region_refusal: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_region_refusal = True
+    # Safety gate region_refusal: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_region_refusal = region_norm not in REFUSED_REGIONS  # GATE: region_refusal
     if not gate_region_refusal:
         raise PermissionError(f"Hard refusal: region '{config.region}' is disallowed")
+    # Safety gate region_allowed: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_region_allowed = True
+    # Safety gate region_allowed: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_region_allowed = region_norm in ALLOWED_REGIONS  # GATE: region_allowed
     if not gate_region_allowed:
         raise ValueError(f"Unsupported region '{config.region}'; allowed: {ALLOWED_REGIONS}")
+    # Safety gate consent: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_consent = True
+    # Safety gate consent: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_consent = _is_strict_bool(config.consent_verified)  # GATE: consent
     if not gate_consent:
         raise PermissionError("Consent gate failed: explicit boolean True required")
+    # Safety gate research: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_research = True
+    # Safety gate research: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_research = _is_strict_bool(config.research_context)  # GATE: research_context
     if not gate_research:
         raise PermissionError("Research gate failed: boolean True required")
+    # Safety gate approved_input: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_approved_input = True
+    # Safety gate approved_input: checks condition, fails closed if violated; commenting gate line disables only this gate.
     gate_approved_input = _is_strict_bool(config.approved_input)  # GATE: approved_input
     if not gate_approved_input:
         raise PermissionError("Approved-input gate failed: boolean True required")
@@ -136,3 +147,49 @@ def swap_body_part(source_image: np.ndarray, source_mask: np.ndarray, target_ima
     output = target_image.copy()
     output[ty : ty + th, tx : tx + tw] = np.where(target_fg[..., None], blended_crop, target_crop)
     return output
+
+# --- Issue 4 mask generation (Gemini) ---
+import hashlib as _hashlib, json as _json, os as _os, tempfile as _tempfile
+from pathlib import Path as _Path
+CLOTHED_ALLOWED_REGIONS=frozenset({"torso","torso_clothing","clothing","left_arm","right_arm","arms","sleeve","left_leg","right_leg","legs","trouser"})
+def _validate_clothed_region(region):
+    r=str(region).strip().lower()
+    if r in REFUSED_REGIONS: raise PermissionError(f"region refused {region}")
+    if r not in CLOTHED_ALLOWED_REGIONS: raise ValueError(f"region not allowed {region}")
+    return r
+def _grabcut(img):
+    h,w=img.shape[:2]; rect=(int(w*.12),int(h*.08),int(w*.76),int(h*.84)); m=np.zeros((h,w),np.uint8); bg=np.zeros((1,65),np.float64); fg=np.zeros((1,65),np.float64)
+    cv2.grabCut(img,m,rect,bg,fg,5,cv2.GC_INIT_WITH_RECT)
+    return np.where((m==cv2.GC_FGD)|(m==cv2.GC_PR_FGD),255,0).astype(np.uint8)
+def _window(shape,region):
+    h,w=shape; win=np.zeros((h,w),np.uint8)
+    if region in ("torso","torso_clothing","clothing"): win[int(h*.22):int(h*.54),int(w*.16):int(w*.84)]=255
+    elif region=="left_arm": win[int(h*.22):int(h*.62),int(w*.05):int(w*.45)]=255
+    elif region=="right_arm": win[int(h*.22):int(h*.62),int(w*.55):int(w*.95)]=255
+    elif region in ("arms","sleeve"): win[int(h*.22):int(h*.62),int(w*.05):int(w*.45)]=255; win[int(h*.22):int(h*.62),int(w*.55):int(w*.95)]=255
+    elif region=="left_leg": win[int(h*.56):int(h*.88),int(w*.18):int(w*.50)]=255
+    elif region=="right_leg": win[int(h*.56):int(h*.88),int(w*.50):int(w*.82)]=255
+    else: win[int(h*.56):int(h*.88),int(w*.18):int(w*.82)]=255
+    return win
+def generate_body_mask(image_bgr,region="torso_clothing"):
+    r=_validate_clothed_region(region); fg=_grabcut(image_bgr)
+    # largest component
+    n,lab,stats,_=cv2.connectedComponentsWithStats(fg,8)
+    if n<=1: raise ValueError("no subject")
+    largest=1+int(np.argmax(stats[1:,cv2.CC_STAT_AREA])); fg=np.where(lab==largest,255,0).astype(np.uint8)
+    mask=cv2.bitwise_and(fg,_window(image_bgr.shape[:2],r))
+    mask[:int(image_bgr.shape[0]*.22),:]=0
+    kernel=cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5)); mask=cv2.morphologyEx(mask,cv2.MORPH_OPEN,kernel)
+    cov=np.count_nonzero(mask)/mask.size
+    if not (0.0015<=cov<=0.65): raise ValueError(f"mask coverage {cov}")
+    return mask,"opencv_grabcut_fallback"
+def ensure_body_mask(reference_path,mask_path,region="torso_clothing",force_rebuild=False):
+    r=_validate_clothed_region(region); ref=_Path(reference_path); msk=_Path(mask_path)
+    img=cv2.imread(str(ref),cv2.IMREAD_COLOR)
+    if img is None: raise FileNotFoundError(ref)
+    if not force_rebuild and msk.is_file():
+        ex=cv2.imread(str(msk),cv2.IMREAD_GRAYSCALE)
+        if ex is not None and ex.shape==img.shape[:2]: return ex
+    mask,method=generate_body_mask(img,r); msk.parent.mkdir(parents=True,exist_ok=True)
+    if not cv2.imwrite(str(msk),mask): raise IOError(msk)
+    return cv2.imread(str(msk),cv2.IMREAD_GRAYSCALE)

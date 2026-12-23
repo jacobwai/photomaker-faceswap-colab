@@ -22,15 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "faceswap"))
 
-REGION_FOLDERS = {
-    "arms": "arms",
-    "chest": "chest",
-    "hands": "hands",
-    "abdomen": "abdomen",
-    "legs": "legs",
-    "feet": "feets",
-    "hair": "hair",
-}
+REGION_FOLDERS = {"torso_clothing":"torso","torso":"torso","clothing":"torso","left_arm":"arms","right_arm":"arms","arms":"arms","sleeve":"arms","left_leg":"legs","right_leg":"legs","legs":"legs","trouser":"legs","chest":"chest","hands":"hands","abdomen":"abdomen","feet":"feets","hair":"hair"}
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
@@ -97,7 +89,7 @@ def _run_body(synthetic: bool) -> None:
 
     import cv2
     import numpy as np
-    from bodyswap import SwapConfig, swap_body_part
+    from bodyswap import SwapConfig, ensure_body_mask, swap_body_part
 
     region = os.environ.get("BODYSWAP_REGION", "left_arm")
     cfg = SwapConfig(
@@ -122,26 +114,19 @@ def _run_body(synthetic: bool) -> None:
         cv2.ellipse(target_mask, (w // 2, h // 2), (60, 90), 0, 0, 360, 255, -1)
         source_path_str = "<synthetic>"
     else:
-        if region == "torso_clothing":
-            source_env = os.environ.get("BODYSWAP_SOURCE", "").strip()
-            if not source_env:
-                raise ValueError(
-                    "BODYSWAP_SOURCE is required when BODYSWAP_REGION=torso_clothing"
-                )
+        source_env = os.environ.get("BODYSWAP_SOURCE", "").strip()
+        if source_env:
             source_path = Path(source_env)
         else:
             folder_name = REGION_FOLDERS.get(region)
             if folder_name is None:
-                source_path = _find_source_image(ref_root, target_path)
-            else:
-                source_path = _find_source_image(ref_root / folder_name, target_path)
-
+                raise ValueError(f"Unknown BODYSWAP_REGION: {region}")
+            source_path = _find_source_image(ref_root / folder_name, target_path)
         source_mask_path = _mask_path_for(source_path)
-
+        source_mask = ensure_body_mask(reference_path=source_path, mask_path=source_mask_path, region=region)
+        target_mask = ensure_body_mask(reference_path=target_path, mask_path=target_mask_path, region=region)
         source_img = cv2.imread(str(source_path), cv2.IMREAD_COLOR)
         target_img = cv2.imread(str(target_path), cv2.IMREAD_COLOR)
-        source_mask = cv2.imread(str(source_mask_path), cv2.IMREAD_GRAYSCALE)
-        target_mask = cv2.imread(str(target_mask_path), cv2.IMREAD_GRAYSCALE)
 
         if source_img is None:
             raise FileNotFoundError(f"Failed to load source image: {source_path}")
