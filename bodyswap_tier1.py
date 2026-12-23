@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-VERSION = "1.4.0"
+VERSION = "1.8.0"
 
 HARD_REFUSE_SUBSTRINGS: Tuple[str, ...] = (
     "groin",
@@ -74,6 +74,8 @@ SUPPORTED_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff
 HEIC_EXTENSIONS = {".heic", ".heif"}
 
 GRABCUT_MAX_SIDE = 512
+GRABCUT_ITERATIONS = 5
+GRABCUT_TORSO_ITERATIONS = 8
 LAB_COLOR_STRENGTH_CAP = 0.35
 FEATHER_SIGMA_CAP = 8.0
 DEFAULT_FEATHER_SIGMA = 4.0
@@ -81,13 +83,19 @@ DEFAULT_FEATHER_SIGMA = 4.0
 DEFAULT_VISIBILITY_THRESHOLD = 0.5
 DEFAULT_POSE_DIST_THRESHOLD = 0.45
 DEFAULT_MIN_COVERAGE = 0.002
+DEFAULT_TORSO_MIN_COVERAGE = 0.01
+DEFAULT_TORSO_SEED_MIN_COVERAGE = 0.06
+DEFAULT_TORSO_SEED_MAX_COVERAGE = 0.12
+DEFAULT_TORSO_SEED_MAX_SCALE = 1.60
 DEFAULT_MAX_COVERAGE = 0.75
 DEFAULT_MIN_MASK_PURITY = 0.80
 DEFAULT_MIN_WARPED_IOU = 0.25
 DEFAULT_MAX_GAP_PCT = 0.18
+DEFAULT_MAX_DISTORTION = 1.35
 SEAM_RING_PX = 7
-PURITY_SEED_DILATE_PX = 31
-ANATOMICAL_CLIP_DILATE_PX = 21
+PURITY_SEED_DILATE_PX = 45
+GRABCUT_CLIP_DILATE_PX = 45
+MIN_SEED_RETENTION_RATIO = 0.50
 
 MP_NOSE = 0
 MP_LEFT_EAR = 7
@@ -174,7 +182,7 @@ def setup_check() -> List[str]:
     for mod_name, pip_pkg, label in (
         ("numpy", "numpy", "numpy"),
         ("cv2", "opencv-python-headless", "opencv-python-headless"),
-        ("mediapipe", "mediapipe==0.10.21 \"numpy<2\"", "mediapipe"),
+        ("mediapipe", 'mediapipe==0.10.21 "numpy<2"', "mediapipe"),
     ):
         try:
             mod = importlib.import_module(mod_name)
@@ -184,7 +192,7 @@ def setup_check() -> List[str]:
                 if pose_mod is None:
                     problems.append(
                         "REQUIRED missing: mediapipe.solutions.pose (mediapipe>=1 lacks solutions API) — "
-                        "install with: pip install mediapipe==0.10.21 \"numpy<2\""
+                        'install with: pip install mediapipe==0.10.21 "numpy<2"'
                     )
         except ImportError:
             problems.append(f"REQUIRED missing: {label} — install with: pip install {pip_pkg}")
@@ -435,6 +443,56 @@ def clean_mask(mask_u8: Any, paired_region: bool = False) -> Any:
     return cv2.bitwise_or(m, holes)
 
 
+def compute_mask_bbox(mask_u8: Any) -> List[int]:
+    np = _import_numpy()
+    ys, xs = np.where(mask_u8 > 127)
+    if len(xs) == 0:
+        return [0, 0, 0, 0]
+    return [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())]
+
+
+def _torso_anatomical_bounds(landmarks: Any, h: int, w: int) -> Tuple[int, int, int, int]:
+    """Compute torso landmark bounds: neck = shoulder_y - 0.18*torso_h, hem = hip_y + 0.25*torso_h, lateral = span + 25%."""
+    np = _import_numpy()
+
+    def pt(idx: int) -> Any:
+        return np.array([np.clip(landmarks[idx, 0], 0, w - 1), np.clip(landmarks[idx, 1], 0, h - 1)], dtype=np.float32)
+
+    ls, rs = pt(MP_LEFT_SHOULDER), pt(MP_RIGHT_SHOULDER)
+    lh, rh = pt(MP_LEFT_HIP), pt(MP_RIGHT_HIP)
+    shoulder_w = max(float(np.linalg.norm(ls - rs)), 16.0)
+    torso_h = max(float(np.linalg.norm(0.5 * (ls + rs) - 0.5 * (lh + rh))), 16.0)
+    sh_y = float(min(ls[1], rs[1], 0.5 * (ls[1] + rs[1])))
+    hip_y = float(max(lh[1], rh[1], 0.5 * (lh[1] + rh[1])))
+
+    y0 = int(np.clip(round(sh_y - 0.18 * torso_h), 0, h - 1))
+    y1 = int(np.clip(round(hip_y + 0.25 * torso_h), 0, h - 1))
+
+    left_x = float(min(ls[0], rs[0], lh[0], rh[0]))
+    right_x = float(max(ls[0], rs[0], lh[0], rh[0]))
+    span_x = max(right_x - left_x, shoulder_w)
+    pad_x = 0.125 * span_x  # +25% total width (12.5% each side)
+    x0 = int(np.clip(round(left_x - pad_x), 0, w - 1))
+    x1 = int(np.clip(round(right_x + pad_x), 0, w - 1))
+    return x0, y0, x1, y1
+
+
+def _trim_torso_mask(mask_u8: Any, landmarks: Any) -> Any:
+    """Trim mask rows beyond neck/hem landmarks and columns beyond shoulder/hip span + 25%."""
+    h, w = mask_u8.shape[:2]
+    x0, y0, x1, y1 = _torso_anatomical_bounds(landmarks, h, w)
+    out = mask_u8.copy()
+    if y0 > 0:
+        out[:y0, :] = 0
+    if y1 + 1 < h:
+        out[y1 + 1 :, :] = 0
+    if x0 > 0:
+        out[:, :x0] = 0
+    if x1 + 1 < w:
+        out[:, x1 + 1 :] = 0
+    return out
+
+
 def _capsule_quad(p0: Any, p1: Any, r0: float, r1: float, h: int, w: int) -> Any:
     np = _import_numpy()
     v = p1 - p0
@@ -446,8 +504,14 @@ def _capsule_quad(p0: Any, p1: Any, r0: float, r1: float, h: int, w: int) -> Any
     return pts.astype(np.int32)
 
 
-def _region_seed_polygons(landmarks: Any, canonical_region: str, h: int, w: int) -> List[Any]:
-    """Body-proportioned seed polygons for GrabCut and purity evaluation."""
+def _region_seed_polygons(
+    landmarks: Any,
+    canonical_region: str,
+    h: int,
+    w: int,
+    scale_factor: float = 1.0,
+) -> List[Any]:
+    """Body-proportioned seed polygons. Torso targets 0.06-0.12 coverage without overshooting."""
     np = _import_numpy()
 
     def pt(idx: int) -> Any:
@@ -459,14 +523,21 @@ def _region_seed_polygons(landmarks: Any, canonical_region: str, h: int, w: int)
     torso_h = max(float(np.linalg.norm(0.5 * (ls + rs) - 0.5 * (lh + rh))), 16.0)
 
     if canonical_region == "torso":
-        horiz = np.array([shoulder_w * 0.22, 0.0], dtype=np.float32)
-        down_hip = np.array([0.0, torso_h * 0.14], dtype=np.float32)
-        up_neck = np.array([0.0, -torso_h * 0.16], dtype=np.float32)
+        # 1.25x shoulder width total (0.625x each side)
+        half_span = shoulder_w * 0.625 * scale_factor
+        sh_mid = 0.5 * (ls + rs)
+        hip_mid = 0.5 * (lh + rh)
+        neck_y = min(ls[1], rs[1], sh_mid[1]) - torso_h * 0.18 * scale_factor
+        hem_y = max(lh[1], rh[1], hip_mid[1]) + torso_h * 0.25 * scale_factor
+        left_x = min(ls[0], rs[0], lh[0], rh[0])
+        right_x = max(ls[0], rs[0], lh[0], rh[0])
+        cx = 0.5 * (left_x + right_x)
+        half_w = max(0.5 * (right_x - left_x), half_span)
         quad = np.array([
-            ls - horiz + up_neck,
-            rs + horiz + up_neck,
-            rh + horiz * 0.9 + down_hip,
-            lh - horiz * 0.9 + down_hip,
+            [cx - half_w, neck_y],
+            [cx + half_w, neck_y],
+            [cx + half_w, hem_y],
+            [cx - half_w, hem_y],
         ], dtype=np.float32)
         quad[:, 0] = np.clip(quad[:, 0], 0, w - 1)
         quad[:, 1] = np.clip(quad[:, 1], 0, h - 1)
@@ -474,9 +545,9 @@ def _region_seed_polygons(landmarks: Any, canonical_region: str, h: int, w: int)
 
     def arm_polys(s_i: int, e_i: int, w_i: int) -> List[Any]:
         sp, ep, wp = pt(s_i), pt(e_i), pt(w_i)
-        r_u = max(shoulder_w * 0.18, 12.0)
-        r_e = max(shoulder_w * 0.14, 10.0)
-        r_w = max(shoulder_w * 0.10, 8.0)
+        r_u = max(shoulder_w * 0.26, 16.0)
+        r_e = max(shoulder_w * 0.20, 13.0)
+        r_w = max(shoulder_w * 0.16, 10.0)
         return [_capsule_quad(sp, ep, r_u, r_e, h, w), _capsule_quad(ep, wp, r_e, r_w, h, w)]
 
     if canonical_region == "left_arm":
@@ -488,9 +559,9 @@ def _region_seed_polygons(landmarks: Any, canonical_region: str, h: int, w: int)
 
     def leg_polys(h_i: int, k_i: int, a_i: int) -> List[Any]:
         hp, kp, ap = pt(h_i), pt(k_i), pt(a_i)
-        r_h = max(shoulder_w * 0.24, 16.0)
-        r_k = max(shoulder_w * 0.18, 12.0)
-        r_a = max(shoulder_w * 0.12, 9.0)
+        r_h = max(shoulder_w * 0.30, 20.0)
+        r_k = max(shoulder_w * 0.22, 15.0)
+        r_a = max(shoulder_w * 0.16, 11.0)
         return [_capsule_quad(hp, kp, r_h, r_k, h, w), _capsule_quad(kp, ap, r_k, r_a, h, w)]
 
     if canonical_region == "left_leg":
@@ -503,7 +574,7 @@ def _region_seed_polygons(landmarks: Any, canonical_region: str, h: int, w: int)
     def hand_poly(w_i: int, t_i: int, i_i: int, p_i: int) -> Any:
         pts = np.array([pt(w_i), pt(t_i), pt(i_i), pt(p_i)], dtype=np.float32)
         ctr = pts.mean(axis=0)
-        rad = max(shoulder_w * 0.08, 10.0)
+        rad = max(shoulder_w * 0.12, 14.0)
         exp = [p + ((p - ctr) / max(float(np.linalg.norm(p - ctr)), 1e-3)) * rad for p in pts]
         q = np.array(exp, dtype=np.float32)
         q[:, 0] = np.clip(q[:, 0], 0, w - 1)
@@ -520,19 +591,130 @@ def _region_seed_polygons(landmarks: Any, canonical_region: str, h: int, w: int)
             hand_poly(MP_RIGHT_WRIST, MP_RIGHT_THUMB, MP_RIGHT_INDEX, MP_RIGHT_PINKY),
         ]
 
-    # Hair: crown-to-ear box proportioned to ear span and torso height
     le, re, nose = pt(MP_LEFT_EAR), pt(MP_RIGHT_EAR), pt(MP_NOSE)
-    ear_span = max(float(np.linalg.norm(le - re)), shoulder_w * 0.45)
-    crown_h = max(ear_span * 1.15, torso_h * 0.35)
+    ear_mid = 0.5 * (le + re)
+    ear_span = max(float(np.linalg.norm(le - re)), shoulder_w * 0.55)
+    min_ear_x = float(min(le[0], re[0]))
+    max_ear_x = float(max(le[0], re[0]))
+    top_y = float(min(nose[1], ear_mid[1]) - max(ear_span * 1.80, torso_h * 0.60))
+    bot_y = float(max(le[1], re[1], nose[1]) + ear_span * 0.65)
     box = np.array([
-        [le[0] - ear_span * 0.25, nose[1] - crown_h],
-        [re[0] + ear_span * 0.25, nose[1] - crown_h],
-        [re[0] + ear_span * 0.22, max(re[1], nose[1]) + ear_span * 0.25],
-        [le[0] - ear_span * 0.22, max(le[1], nose[1]) + ear_span * 0.25],
+        [min_ear_x - ear_span * 0.55, top_y],
+        [max_ear_x + ear_span * 0.55, top_y],
+        [max_ear_x + ear_span * 0.55, bot_y],
+        [min_ear_x - ear_span * 0.55, bot_y],
     ], dtype=np.float32)
     box[:, 0] = np.clip(box[:, 0], 0, w - 1)
     box[:, 1] = np.clip(box[:, 1], 0, h - 1)
     return [box.astype(np.int32)]
+
+
+def _build_validated_seed(
+    landmarks: Any,
+    canonical_region: str,
+    h: int,
+    w: int,
+) -> Tuple[Any, float, int, bool]:
+    """Build seed mask; torso aims for 0.06-0.12 coverage with capped expansion."""
+    import cv2
+
+    np = _import_numpy()
+    scale_factor = 1.0
+    steps = 0
+    expanded = False
+
+    def _rasterize(sf: float) -> Tuple[Any, float]:
+        polys = _region_seed_polygons(landmarks, canonical_region, h, w, scale_factor=sf)
+        m = np.zeros((h, w), dtype=np.uint8)
+        valid = [p for p in polys if len(p) >= 3]
+        if valid:
+            cv2.fillPoly(m, valid, 255)
+        else:
+            m[h // 4 : 3 * h // 4, w // 4 : 3 * w // 4] = 255
+        if canonical_region == "torso":
+            m = _trim_torso_mask(m, landmarks)
+        cov = float(np.count_nonzero(m > 0)) / float(max(m.size, 1))
+        return m, cov
+
+    seed, seed_cov = _rasterize(scale_factor)
+    if canonical_region == "torso":
+        while seed_cov < DEFAULT_TORSO_SEED_MIN_COVERAGE and scale_factor < DEFAULT_TORSO_SEED_MAX_SCALE:
+            steps += 1
+            expanded = True
+            scale_factor = min(DEFAULT_TORSO_SEED_MAX_SCALE, scale_factor * 1.15)
+            seed, seed_cov = _rasterize(scale_factor)
+            if seed_cov >= DEFAULT_TORSO_SEED_MAX_COVERAGE or scale_factor >= DEFAULT_TORSO_SEED_MAX_SCALE:
+                break
+
+    return seed, seed_cov, steps, expanded
+
+
+def _draw_torso_central_strip_core(seed_mask: Any, landmarks: Any, sh: int, sw: int) -> Any:
+    """Central vertical strip 30% seed width between shoulder and hip midpoints."""
+    np = _import_numpy()
+    ys, xs = np.where(seed_mask > 0)
+    if len(xs) == 0:
+        return np.zeros((sh, sw), dtype=np.uint8)
+    x_min, x_max = int(xs.min()), int(xs.max())
+    span_w = max(x_max - x_min, 1)
+    strip_half = max(2, int(round(0.15 * span_w)))
+    cx = int(round(0.5 * (float(landmarks[MP_LEFT_SHOULDER, 0]) + float(landmarks[MP_RIGHT_SHOULDER, 0]))))
+    cx = int(np.clip(cx, x_min + strip_half, max(x_min + strip_half, x_max - strip_half)))
+
+    sh_y = int(np.clip(round(0.5 * (float(landmarks[MP_LEFT_SHOULDER, 1]) + float(landmarks[MP_RIGHT_SHOULDER, 1]))), 0, sh - 1))
+    hip_y = int(np.clip(round(0.5 * (float(landmarks[MP_LEFT_HIP, 1]) + float(landmarks[MP_RIGHT_HIP, 1]))), 0, sh - 1))
+    y0, y1 = min(sh_y, hip_y), max(sh_y, hip_y)
+    if y1 <= y0:
+        y0, y1 = int(ys.min()), int(ys.max())
+
+    core = np.zeros((sh, sw), dtype=np.uint8)
+    core[y0 : y1 + 1, max(0, cx - strip_half) : min(sw, cx + strip_half + 1)] = 255
+    return np.where(seed_mask > 0, core, 0).astype(np.uint8)
+
+
+def _draw_joint_sure_fg_cores(seed_mask: Any, landmarks: Any, canonical_region: str, sh: int, sw: int) -> Any:
+    """Small joint-centred GC_FGD cores for non-torso regions (v1.6 behavior)."""
+    import cv2
+
+    np = _import_numpy()
+    cores = np.zeros((sh, sw), dtype=np.uint8)
+    rad = max(3, int(round(min(sh, sw) * 0.02)))
+
+    def _pt(idx: int) -> Tuple[int, int]:
+        return (int(np.clip(round(landmarks[idx, 0]), 0, sw - 1)), int(np.clip(round(landmarks[idx, 1]), 0, sh - 1)))
+
+    if canonical_region == "hair":
+        le, re, nose = np.array(_pt(MP_LEFT_EAR), dtype=np.float32), np.array(_pt(MP_RIGHT_EAR), dtype=np.float32), np.array(_pt(MP_NOSE), dtype=np.float32)
+        ear_span = max(float(np.linalg.norm(le - re)), 16.0)
+        crown_x = int(np.clip(round(0.5 * (le[0] + re[0])), 0, sw - 1))
+        crown_y = int(np.clip(round(min(nose[1], 0.5 * (le[1] + re[1])) - ear_span * 0.65), 0, sh - 1))
+        cv2.circle(cores, (crown_x, crown_y), rad * 2, 255, -1)
+    else:
+        for idx in REQUIRED_JOINTS.get(canonical_region, []):
+            cv2.circle(cores, _pt(idx), rad, 255, -1)
+
+    return cv2.bitwise_and(cores, seed_mask)
+
+
+def _seed_color_cluster_fallback(small_bgr: Any, seed_small: Any) -> Any:
+    """Fallback mask: seed intersected with dominant colour cluster inside seed."""
+    import cv2
+
+    np = _import_numpy()
+    ys, xs = np.where(seed_small > 0)
+    if len(xs) < 16:
+        return seed_small
+    lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
+    samples = lab[ys, xs, :2]
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
+    k = min(3, len(samples))
+    _, labels, _ = cv2.kmeans(samples, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+    counts = np.bincount(labels.ravel(), minlength=k)
+    dominant = int(np.argmax(counts))
+    cluster_mask = np.zeros(seed_small.shape, dtype=np.uint8)
+    cluster_mask[ys[labels.ravel() == dominant], xs[labels.ravel() == dominant]] = 255
+    inter = cv2.bitwise_and(seed_small, cluster_mask)
+    return inter if int(np.count_nonzero(inter > 0)) > 0 else seed_small
 
 
 def compute_mask_purity(mask_u8: Any, landmarks: Any, canonical_region: str) -> float:
@@ -669,8 +851,13 @@ def _try_mobilesam_mask(img_bgr: Any, landmarks: Any, canonical_region: str, bac
         return None
 
 
-def _grabcut_mask_downscaled(img_bgr: Any, landmarks: Any, canonical_region: str) -> Any:
-    """OpenCV GrabCut with sure-BG outside dilated seed, PR band, and eroded sure-FG core."""
+def _grabcut_mask_downscaled(
+    img_bgr: Any,
+    landmarks: Any,
+    canonical_region: str,
+    paired_region: bool = False,
+) -> Tuple[Any, Dict[str, Any]]:
+    """OpenCV GrabCut with torso 30% central-strip sure-FG, anatomical row/col trim, retention retries."""
     import cv2
 
     np = _import_numpy()
@@ -683,43 +870,84 @@ def _grabcut_mask_downscaled(img_bgr: Any, landmarks: Any, canonical_region: str
     lm_s[:, 0] *= scale
     lm_s[:, 1] *= scale
 
-    polys = _region_seed_polygons(lm_s, canonical_region, sh, sw)
-    seed = np.zeros((sh, sw), dtype=np.uint8)
-    valid_polys = [p for p in polys if len(p) >= 3]
-    if valid_polys:
-        cv2.fillPoly(seed, valid_polys, 255)
+    seed_full, seed_coverage, seed_steps, seed_expanded = _build_validated_seed(landmarks, canonical_region, h, w)
+    seed_small = cv2.resize(seed_full, (sw, sh), interpolation=cv2.INTER_NEAREST)
+
+    if canonical_region == "torso":
+        ys, xs = np.where(seed_small > 0)
+        if len(xs) > 0:
+            span_diag = max(float(xs.max() - xs.min()), float(ys.max() - ys.min()), 8.0)
+            k_size = max(5, int(round(span_diag * 0.22)) | 1)
+        else:
+            k_size = 33
+        k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+        outer_band = cv2.dilate(seed_small, k_outer) > 0
+        core_fg = _draw_torso_central_strip_core(seed_small, lm_s, sh, sw) > 0
+        iters = GRABCUT_TORSO_ITERATIONS
     else:
-        seed[sh // 4 : 3 * sh // 4, sw // 4 : 3 * sw // 4] = 255
+        k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (33, 33))
+        outer_band = cv2.dilate(seed_small, k_outer) > 0
+        core_fg = _draw_joint_sure_fg_cores(seed_small, lm_s, canonical_region, sh, sw) > 0
+        iters = GRABCUT_ITERATIONS
 
-    k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-    k_core = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
-    outer_band = cv2.dilate(seed, k_outer) > 0
-    core_fg = cv2.erode(seed, k_core) > 0
-
-    gc_mask = np.full((sh, sw), cv2.GC_BGD, dtype=np.uint8)
-    gc_mask[outer_band] = cv2.GC_PR_BGD
-    gc_mask[seed > 0] = cv2.GC_PR_FGD
-    if int(np.count_nonzero(core_fg)) >= 16:
-        gc_mask[core_fg] = cv2.GC_FGD
-
-    bgd = np.zeros((1, 65), np.float64)
-    fgd = np.zeros((1, 65), np.float64)
-    try:
-        cv2.grabCut(small, gc_mask, None, bgd, fgd, 3, cv2.GC_INIT_WITH_MASK)
-    except Exception:
-        pass
-    bin_small = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
-    up = cv2.resize(bin_small, (w, h), interpolation=cv2.INTER_NEAREST)
-
-    # Clip GrabCut output to anatomically dilated seed so leaks outside the region do not pollute mask
-    seed_full = np.zeros((h, w), dtype=np.uint8)
-    polys_full = _region_seed_polygons(landmarks, canonical_region, h, w)
-    valid_full = [p for p in polys_full if len(p) >= 3]
-    if valid_full:
-        cv2.fillPoly(seed_full, valid_full, 255)
-    k_clip = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ANATOMICAL_CLIP_DILATE_PX, ANATOMICAL_CLIP_DILATE_PX))
+    k_clip = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (GRABCUT_CLIP_DILATE_PX, GRABCUT_CLIP_DILATE_PX))
     clip_mask = cv2.dilate(seed_full, k_clip) > 0
-    return np.where(clip_mask, up, 0).astype(np.uint8)
+
+    def _run_gc(use_sure_fg: bool) -> Any:
+        gc_mask = np.full((sh, sw), cv2.GC_BGD, dtype=np.uint8)
+        gc_mask[outer_band] = cv2.GC_PR_BGD
+        gc_mask[seed_small > 0] = cv2.GC_PR_FGD
+        if use_sure_fg and int(np.count_nonzero(core_fg)) >= 4:
+            gc_mask[core_fg] = cv2.GC_FGD
+        bgd = np.zeros((1, 65), np.float64)
+        fgd = np.zeros((1, 65), np.float64)
+        try:
+            cv2.grabCut(small, gc_mask, None, bgd, fgd, iters, cv2.GC_INIT_WITH_MASK)
+        except Exception:
+            pass
+        bin_small = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        up = cv2.resize(bin_small, (w, h), interpolation=cv2.INTER_NEAREST)
+        up = np.where(clip_mask, up, 0).astype(np.uint8)
+        if canonical_region == "torso":
+            up = _trim_torso_mask(up, landmarks)
+        return up
+
+    retry_count = 0
+    method_used = "grabcut_torso_8iter" if canonical_region == "torso" else "grabcut_downscaled_512"
+    raw = _run_gc(use_sure_fg=True)
+    cleaned = clean_mask(raw, paired_region=paired_region)
+    cov = float(np.count_nonzero(cleaned > 127)) / float(cleaned.size)
+
+    if cov == 0.0 or cov < MIN_SEED_RETENTION_RATIO * seed_coverage:
+        retry_count += 1
+        method_used = "grabcut_pr_only_retry"
+        raw_retry = _run_gc(use_sure_fg=False)
+        cleaned_retry = clean_mask(raw_retry, paired_region=paired_region)
+        cov_retry = float(np.count_nonzero(cleaned_retry > 127)) / float(cleaned_retry.size)
+        if cov_retry > cov:
+            raw = raw_retry
+            cov = cov_retry
+
+    if cov == 0.0 or (canonical_region == "torso" and cov < MIN_SEED_RETENTION_RATIO * seed_coverage):
+        retry_count += 1
+        method_used = "seed_color_cluster_fallback"
+        cc_small = _seed_color_cluster_fallback(small, seed_small)
+        raw_cc = cv2.resize(cc_small, (w, h), interpolation=cv2.INTER_NEAREST)
+        if canonical_region == "torso":
+            raw_cc = _trim_torso_mask(raw_cc, landmarks)
+        cleaned_cc = clean_mask(raw_cc, paired_region=paired_region)
+        cov_cc = float(np.count_nonzero(cleaned_cc > 127)) / float(cleaned_cc.size)
+        if cov_cc >= cov:
+            raw = raw_cc if cov_cc > 0.0 else seed_full
+
+    info = {
+        "method": method_used,
+        "seed_coverage": round(seed_coverage, 6),
+        "seed_expansion_steps": seed_steps,
+        "seed_expanded": seed_expanded,
+        "retry_count": retry_count,
+    }
+    return raw, info
 
 
 def get_or_create_mask(
@@ -750,6 +978,12 @@ def get_or_create_mask(
                     purity = compute_mask_purity(cached, landmarks, canonical_region)
                     meta["reused"] = True
                     meta["purity"] = round(purity, 4)
+                    meta["pre_clip_purity"] = meta.get("pre_clip_purity", round(purity, 4))
+                    meta["mask_bbox"] = compute_mask_bbox(cached)
+                    meta["seed_coverage"] = meta.get("seed_coverage", 0.0)
+                    meta["seed_expansion_steps"] = meta.get("seed_expansion_steps", 0)
+                    meta["seed_expanded"] = meta.get("seed_expanded", False)
+                    meta["retry_count"] = meta.get("retry_count", 0)
                     meta["mask_path"] = str(mask_path)
                     meta["sidecar_path"] = str(meta_path)
                     if debug_dir is not None:
@@ -759,18 +993,30 @@ def get_or_create_mask(
             pass
 
     backend_warnings: List[str] = []
+    seed_info: Dict[str, Any] = {
+        "seed_coverage": 0.0,
+        "seed_expansion_steps": 0,
+        "seed_expanded": False,
+        "retry_count": 0,
+    }
     raw = _try_schp_mask(img_bgr, spec["labels"], backend_warnings)
     method = "schp"
     if raw is None:
         raw = _try_mobilesam_mask(img_bgr, landmarks, canonical_region, backend_warnings)
         method = "mobilesam_onnx"
     if raw is None:
-        raw = _grabcut_mask_downscaled(img_bgr, landmarks, canonical_region)
-        method = "grabcut_downscaled_512"
+        raw, seed_info = _grabcut_mask_downscaled(
+            img_bgr, landmarks, canonical_region, paired_region=bool(spec["paired"])
+        )
+        method = str(seed_info.get("method", "grabcut_downscaled_512"))
 
+    pre_clip_purity = compute_mask_purity(raw, landmarks, canonical_region)
+    if canonical_region == "torso":
+        raw = _trim_torso_mask(raw, landmarks)
     cleaned = clean_mask(raw, paired_region=bool(spec["paired"]))
     coverage = float(np.count_nonzero(cleaned > 127)) / float(cleaned.size)
     purity = compute_mask_purity(cleaned, landmarks, canonical_region)
+    bbox = compute_mask_bbox(cleaned)
 
     meta = {
         "method": method,
@@ -778,7 +1024,13 @@ def get_or_create_mask(
         "labels": spec["labels"],
         "sha256": img_hash,
         "coverage": round(coverage, 6),
+        "seed_coverage": seed_info["seed_coverage"],
+        "seed_expansion_steps": seed_info["seed_expansion_steps"],
+        "seed_expanded": seed_info["seed_expanded"],
+        "retry_count": seed_info["retry_count"],
         "purity": round(purity, 4),
+        "pre_clip_purity": round(pre_clip_purity, 4),
+        "mask_bbox": bbox,
         "version": VERSION,
         "reused": False,
         "warnings": backend_warnings,
@@ -831,38 +1083,102 @@ def warp_tps_remap(img: Any, mask: Any, src_pts: Any, dst_pts: Any, out_hw: Tupl
     )
 
 
-def _get_warp_points(lm_ref: Any, lm_tgt: Any, canonical_region: str) -> Tuple[str, Any, Any]:
+def _bbox_corners(bbox: List[int]) -> Any:
+    np = _import_numpy()
+    x0, y0, x1, y1 = [float(v) for v in bbox]
+    if x1 <= x0 or y1 <= y0:
+        return np.zeros((0, 2), dtype=np.float32)
+    return np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+
+
+def _compute_region_scales(
+    ref_pts: Any,
+    tgt_pts: Any,
+    ref_bbox: List[int],
+    tgt_bbox: List[int],
+) -> Tuple[float, float, float]:
+    """Compute per-region scale_x/scale_y from region landmark span + mask bbox, capped distortion <= 1.35."""
+    np = _import_numpy()
+    rx_span = max(float(ref_pts[:, 0].max() - ref_pts[:, 0].min()), 1.0)
+    ry_span = max(float(ref_pts[:, 1].max() - ref_pts[:, 1].min()), 1.0)
+    tx_span = max(float(tgt_pts[:, 0].max() - tgt_pts[:, 0].min()), 1.0)
+    ty_span = max(float(tgt_pts[:, 1].max() - tgt_pts[:, 1].min()), 1.0)
+
+    sx = tx_span / rx_span
+    sy = ty_span / ry_span
+
+    if ref_bbox[2] > ref_bbox[0] and tgt_bbox[2] > tgt_bbox[0]:
+        sx = 0.5 * (sx + float(tgt_bbox[2] - tgt_bbox[0]) / max(float(ref_bbox[2] - ref_bbox[0]), 1.0))
+    if ref_bbox[3] > ref_bbox[1] and tgt_bbox[3] > tgt_bbox[1]:
+        sy = 0.5 * (sy + float(tgt_bbox[3] - tgt_bbox[1]) / max(float(ref_bbox[3] - ref_bbox[1]), 1.0))
+
+    raw_distortion = float(max(sx / max(sy, 1e-6), sy / max(sx, 1e-6)))
+    if raw_distortion > DEFAULT_MAX_DISTORTION:
+        u = float(np.clip(min(sx, sy), 0.25, 4.0))
+        return u, u, raw_distortion
+    return float(sx), float(sy), raw_distortion
+
+
+def _get_warp_points(
+    lm_ref: Any,
+    lm_tgt: Any,
+    canonical_region: str,
+    ref_bbox: List[int],
+    tgt_bbox: List[int],
+) -> Tuple[str, Any, Any, float, float, float]:
     np = _import_numpy()
     mapping = {
-        "torso": ("perspective", [MP_LEFT_SHOULDER, MP_RIGHT_SHOULDER, MP_RIGHT_HIP, MP_LEFT_HIP]),
-        "left_arm": ("tps", [MP_LEFT_SHOULDER, MP_LEFT_ELBOW, MP_LEFT_WRIST]),
-        "right_arm": ("tps", [MP_RIGHT_SHOULDER, MP_RIGHT_ELBOW, MP_RIGHT_WRIST]),
-        "arms": ("tps", [MP_LEFT_SHOULDER, MP_LEFT_ELBOW, MP_LEFT_WRIST, MP_RIGHT_SHOULDER, MP_RIGHT_ELBOW, MP_RIGHT_WRIST]),
-        "left_leg": ("tps", [MP_LEFT_HIP, MP_LEFT_KNEE, MP_LEFT_ANKLE]),
-        "right_leg": ("tps", [MP_RIGHT_HIP, MP_RIGHT_KNEE, MP_RIGHT_ANKLE]),
-        "legs": ("tps", [MP_LEFT_HIP, MP_LEFT_KNEE, MP_LEFT_ANKLE, MP_RIGHT_HIP, MP_RIGHT_KNEE, MP_RIGHT_ANKLE]),
-        "left_hand": ("tps", [MP_LEFT_WRIST, MP_LEFT_THUMB, MP_LEFT_INDEX, MP_LEFT_PINKY]),
-        "right_hand": ("tps", [MP_RIGHT_WRIST, MP_RIGHT_THUMB, MP_RIGHT_INDEX, MP_RIGHT_PINKY]),
-        "hands": ("tps", [MP_LEFT_WRIST, MP_LEFT_INDEX, MP_RIGHT_WRIST, MP_RIGHT_INDEX]),
-        "hair": ("affine", [MP_NOSE, MP_LEFT_EAR, MP_RIGHT_EAR]),
+        "torso": [MP_LEFT_SHOULDER, MP_RIGHT_SHOULDER, MP_RIGHT_HIP, MP_LEFT_HIP],
+        "left_arm": [MP_LEFT_SHOULDER, MP_LEFT_ELBOW, MP_LEFT_WRIST],
+        "right_arm": [MP_RIGHT_SHOULDER, MP_RIGHT_ELBOW, MP_RIGHT_WRIST],
+        "arms": [MP_LEFT_SHOULDER, MP_LEFT_ELBOW, MP_LEFT_WRIST, MP_RIGHT_SHOULDER, MP_RIGHT_ELBOW, MP_RIGHT_WRIST],
+        "left_leg": [MP_LEFT_HIP, MP_LEFT_KNEE, MP_LEFT_ANKLE],
+        "right_leg": [MP_RIGHT_HIP, MP_RIGHT_KNEE, MP_RIGHT_ANKLE],
+        "legs": [MP_LEFT_HIP, MP_LEFT_KNEE, MP_LEFT_ANKLE, MP_RIGHT_HIP, MP_RIGHT_KNEE, MP_RIGHT_ANKLE],
+        "left_hand": [MP_LEFT_WRIST, MP_LEFT_THUMB, MP_LEFT_INDEX, MP_LEFT_PINKY],
+        "right_hand": [MP_RIGHT_WRIST, MP_RIGHT_THUMB, MP_RIGHT_INDEX, MP_RIGHT_PINKY],
+        "hands": [MP_LEFT_WRIST, MP_LEFT_INDEX, MP_RIGHT_WRIST, MP_RIGHT_INDEX],
+        "hair": [MP_NOSE, MP_LEFT_EAR, MP_RIGHT_EAR],
     }
-    wtype, idxs = mapping.get(canonical_region, ("affine", [MP_NOSE, MP_LEFT_EAR, MP_RIGHT_EAR]))
-    return wtype, lm_ref[idxs, :2].astype(np.float32), lm_tgt[idxs, :2].astype(np.float32)
+    idxs = mapping.get(canonical_region, [MP_NOSE, MP_LEFT_EAR, MP_RIGHT_EAR])
+    src_pts = lm_ref[idxs, :2].astype(np.float32)
+    dst_pts = lm_tgt[idxs, :2].astype(np.float32)
+
+    sx, sy, distortion = _compute_region_scales(src_pts, dst_pts, ref_bbox, tgt_bbox)
+
+    rc = _bbox_corners(ref_bbox)
+    tc = _bbox_corners(tgt_bbox)
+    if len(rc) == 4 and len(tc) == 4:
+        if canonical_region == "torso":
+            # Align actual mask bbox neck/hem rows directly to target mask bbox rows
+            src_pts = np.vstack([src_pts, rc])
+            dst_pts = np.vstack([dst_pts, tc])
+        else:
+            rc_ctr = rc.mean(axis=0)
+            tc_ctr = tc.mean(axis=0)
+            tc_scaled = tc_ctr + (rc - rc_ctr) * np.array([sx, sy], dtype=np.float32)
+            src_pts = np.vstack([src_pts, rc])
+            dst_pts = np.vstack([dst_pts, tc_scaled])
+
+    return "tps", src_pts, dst_pts, sx, sy, distortion
 
 
-def warp_region(ref_img: Any, ref_mask: Any, lm_ref: Any, lm_tgt: Any, canonical_region: str, out_hw: Tuple[int, int]) -> Tuple[Any, Any, str, int]:
-    import cv2
-
-    warp_type, src_pts, dst_pts = _get_warp_points(lm_ref, lm_tgt, canonical_region)
-    h, w = out_hw
-    if warp_type == "perspective" and len(src_pts) == 4:
-        mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
-        return cv2.warpPerspective(ref_img, mat, (w, h), flags=cv2.INTER_LINEAR), cv2.warpPerspective(ref_mask, mat, (w, h), flags=cv2.INTER_NEAREST), "perspective", 4
-    if warp_type == "tps" and len(src_pts) >= 3:
-        wi, wm = warp_tps_remap(ref_img, ref_mask, src_pts, dst_pts, out_hw)
-        return wi, wm, "tps", len(src_pts)
-    mat = cv2.getAffineTransform(src_pts[:3], dst_pts[:3])
-    return cv2.warpAffine(ref_img, mat, (w, h), flags=cv2.INTER_LINEAR), cv2.warpAffine(ref_mask, mat, (w, h), flags=cv2.INTER_NEAREST), "affine", 3
+def warp_region(
+    ref_img: Any,
+    ref_mask: Any,
+    lm_ref: Any,
+    lm_tgt: Any,
+    canonical_region: str,
+    out_hw: Tuple[int, int],
+    ref_bbox: List[int],
+    tgt_bbox: List[int],
+) -> Tuple[Any, Any, str, int, Dict[str, float]]:
+    warp_type, src_pts, dst_pts, sx, sy, distortion = _get_warp_points(
+        lm_ref, lm_tgt, canonical_region, ref_bbox, tgt_bbox
+    )
+    wi, wm = warp_tps_remap(ref_img, ref_mask, src_pts, dst_pts, out_hw)
+    metrics = {"scale_x": round(sx, 4), "scale_y": round(sy, 4), "distortion": round(distortion, 4)}
+    return wi, wm, warp_type, len(src_pts), metrics
 
 
 def lab_color_match(src_bgr: Any, tgt_bgr: Any, mask_u8: Any, strength: float = 0.25) -> Tuple[Any, float]:
@@ -1059,6 +1375,15 @@ def run_tier1(cfg: Tier1Config) -> Path:
             "occlusion_order": spec["order"],
             "candidates": [],
             "chosen_ref": None,
+            "mask_bbox": [0, 0, 0, 0],
+            "seed_coverage": 0.0,
+            "seed_expansion_steps": 0,
+            "seed_expanded": False,
+            "retry_count": 0,
+            "method": None,
+            "scale_x": 1.0,
+            "scale_y": 1.0,
+            "distortion": 1.0,
             "warnings": [],
             "gates": {},
             "status": "failed",
@@ -1096,6 +1421,12 @@ def run_tier1(cfg: Tier1Config) -> Path:
 
         tgt_mask, tgt_meta = get_or_create_mask(cfg.target, target_bgr, lm_tgt, canonical_region, cfg.debug_dir, force_remask_ok)
         r_rep["target_mask_meta"] = tgt_meta
+        r_rep["mask_bbox"] = tgt_meta.get("mask_bbox", [0, 0, 0, 0])
+        r_rep["seed_coverage"] = tgt_meta.get("seed_coverage", 0.0)
+        r_rep["seed_expansion_steps"] = tgt_meta.get("seed_expansion_steps", 0)
+        r_rep["seed_expanded"] = tgt_meta.get("seed_expanded", False)
+        r_rep["retry_count"] = tgt_meta.get("retry_count", 0)
+        r_rep["method"] = tgt_meta.get("method")
 
         best_cand: Optional[Dict[str, Any]] = None
         for cand_path in candidate_files:
@@ -1135,12 +1466,14 @@ def run_tier1(cfg: Tier1Config) -> Path:
 
         ref_mask, ref_meta = get_or_create_mask(best_cand["path"], best_cand["bgr"], best_cand["lm"], canonical_region, cfg.debug_dir, force_remask_ok)
         r_rep["ref_mask_meta"] = ref_meta
+        r_rep["retry_count"] = int(tgt_meta.get("retry_count", 0)) + int(ref_meta.get("retry_count", 0))
 
         # Gate: mask_nonempty — target and reference masks must contain foreground pixels
         gate_mask_nonempty_ok = bool(np.count_nonzero(tgt_mask > 127) > 0 and np.count_nonzero(ref_mask > 127) > 0)
 
+        min_cov = DEFAULT_TORSO_MIN_COVERAGE if canonical_region == "torso" else DEFAULT_MIN_COVERAGE
         # Gate: coverage_range — mask area fractions must stay inside plausible bounds
-        gate_coverage_range_ok = bool(DEFAULT_MIN_COVERAGE <= tgt_meta["coverage"] <= DEFAULT_MAX_COVERAGE and DEFAULT_MIN_COVERAGE <= ref_meta["coverage"] <= DEFAULT_MAX_COVERAGE)
+        gate_coverage_range_ok = bool(min_cov <= tgt_meta["coverage"] <= DEFAULT_MAX_COVERAGE and min_cov <= ref_meta["coverage"] <= DEFAULT_MAX_COVERAGE)
 
         # Gate: mask_purity — geometric purity inside dilated pose-seed polygon must be >= 0.80
         gate_mask_purity_ok = bool(float(tgt_meta.get("purity", 0.0)) >= DEFAULT_MIN_MASK_PURITY and float(ref_meta.get("purity", 0.0)) >= DEFAULT_MIN_MASK_PURITY)
@@ -1165,9 +1498,12 @@ def run_tier1(cfg: Tier1Config) -> Path:
                 all_regions_gates_passed = False
             continue
 
+        ref_bbox = ref_meta.get("mask_bbox", [0, 0, 0, 0])
+        tgt_bbox = tgt_meta.get("mask_bbox", [0, 0, 0, 0])
+
         try:
-            warped_img, warped_mask, warp_type, warp_pts = warp_region(
-                best_cand["bgr"], ref_mask, best_cand["lm"], lm_tgt, canonical_region, (th, tw)
+            warped_img, warped_mask, warp_type, warp_pts, scale_metrics = warp_region(
+                best_cand["bgr"], ref_mask, best_cand["lm"], lm_tgt, canonical_region, (th, tw), ref_bbox, tgt_bbox
             )
             iou = compute_iou(tgt_mask, warped_mask)
             gap_ring, gap_pct = compute_gap_and_seam_ring(tgt_mask, warped_mask)
@@ -1178,6 +1514,10 @@ def run_tier1(cfg: Tier1Config) -> Path:
             failures += 1
             all_regions_gates_passed = False
             continue
+
+        r_rep.update(scale_metrics)
+        if float(scale_metrics["distortion"]) > DEFAULT_MAX_DISTORTION:
+            r_rep["warnings"].append(f"proportion_distortion_exceeds_cap:{scale_metrics['distortion']}")
 
         # Gate: warped_iou — warped mask must overlap target region mask >= 0.25
         gate_warped_iou_ok = bool(iou >= DEFAULT_MIN_WARPED_IOU)
